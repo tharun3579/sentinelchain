@@ -91,24 +91,14 @@ async function runPipeline() {
     `Running advanced vulnerability scanner on ${repoInfo ? repoInfo.path : 'default repo'}`
   );
 
-  // Step 2: Payload Generation (try AI first, fallback to deterministic)
-  console.log('\n🔄 Payload Generation: Attempting AI generation first');
-  let payloadCommand = repoInfo ? `node agents/adsyn_together.js "${repoPath}"` : 'node agents/adsyn_together.js';
-  let payloadResult = runStep(
-    'Payload Generation (AI)',
+  // Step 2: Payload Generation (LLM-only, no fallback)
+  console.log('\n🔄 Payload Generation: Using LLM API (no fallback)');
+  const payloadCommand = repoInfo ? `node agents/adsyn_together.js "${repoPath}"` : 'node agents/adsyn_together.js';
+  const payloadResult = runStep(
+    'Payload Generation (LLM)',
     payloadCommand,
-    `Generating adversarial payload using AI for ${repoInfo ? repoInfo.path : 'default repo'}`
+    `Generating adversarial payload using LLM for ${repoInfo ? repoInfo.path : 'default repo'}`
   );
-
-  if (!payloadResult.success) {
-    console.log('⚠️ AI payload generation failed, using deterministic fallback');
-    const fallbackCommand = repoInfo ? `node agents/adsyn.js "${repoPath}"` : 'node agents/adsyn.js';
-    payloadResult = runStep(
-      'Payload Generation (Deterministic)',
-      fallbackCommand,
-      `Generating payload with deterministic script for ${repoInfo ? repoInfo.path : 'default repo'}`
-    );
-  }
   results.payload = payloadResult;
 
   // Step 3: Docker Runner (only if we have an imported repo)

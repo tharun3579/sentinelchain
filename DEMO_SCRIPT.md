@@ -73,11 +73,11 @@ node dashboard/server.js
   - HTTP route vulnerabilities
 - **Output**: `ledger/graph.json` with vulnerability graph
 
-#### **Step 2: Payload Generation (AI-Powered)**
-- **Agent**: `agents/adsyn_together.js` (AI) → `agents/adsyn.js` (fallback)
-- **Function**: Generates context-aware attack payloads
-- **Uses**: OpenRouter API with vulnerability analysis
-- **Output**: `ledger/last_payload.json` with attack vectors
+#### **Step 2: Payload Generation (LLM-Only)**
+- **Agent**: `agents/adsyn_together.js` (LLM-only, no fallback)
+- **Function**: Generates context-aware attack payloads using LLM API
+- **Uses**: OpenRouter API with FAAM vulnerability analysis
+- **Output**: `ledger/last_payload.json` with LLM-generated attack vectors
 
 #### **Step 3: RedAgent Attack Simulation**
 - **Agent**: `agents/red.js`

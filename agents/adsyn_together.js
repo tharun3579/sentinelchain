@@ -1,230 +1,321 @@
-require('dotenv').config();
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
-const { exec } = require('child_process');
+
+// Load environment variables from .env file directly
+const envPath = path.join(__dirname, '..', '.env');
+if (fs.existsSync(envPath)) {
+  const envContent = fs.readFileSync(envPath, 'utf8');
+  const envLines = envContent.split('\n');
+  for (const line of envLines) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith('#')) {
+      const [key, ...valueParts] = trimmed.split('=');
+      if (key && valueParts.length > 0) {
+        const value = valueParts.join('=').trim();
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+/**
+ * Check if an error is transient (network-level) and should be retried
+ */
+function isTransientError(error) {
+  if (!error) return false;
+
+  // Check for network-level errors
+  const errorMessage = error.message || '';
+  const errorCode = error.code || '';
+
+  // ECONNRESET, ETIMEDOUT, and connection-related errors
+  if (errorCode === 'ECONNRESET' || errorCode === 'ETIMEDOUT' ||
+      errorCode === 'ECONNREFUSED' || errorCode === 'ENOTFOUND' ||
+      errorMessage.includes('ECONNRESET') ||
+      errorMessage.includes('read ECONNRESET') ||
+      errorMessage.includes('write ECONNRESET')) {
+    return true;
+  }
+
+  // HTTP status codes that might be transient
+  if (error.response) {
+    const status = error.response.status;
+    // 401 Unauthorized (sometimes transient with providers), 408 Request Timeout, 429 Too Many Requests, 500+ server errors
+    if (status === 401 || status === 408 || status === 429 || status >= 500) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Retry an async function with exponential backoff
+ */
+async function retryWithBackoff(fn, maxRetries = 3, baseDelay = 1000) {
+  let lastError;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+
+      if (attempt < maxRetries && isTransientError(error)) {
+        const delay = baseDelay * Math.pow(2, attempt); // Exponential backoff
+        console.log(`Transient error detected (attempt ${attempt + 1}/${maxRetries + 1}): ${error.message}. Retrying in ${delay}ms...`);
+
+        // Log retry attempt
+        const retryLog = {
+          timestamp: new Date().toISOString(),
+          agent: 'adsyn_together',
+          event: 'retry_attempt',
+          attempt: attempt + 1,
+          maxRetries: maxRetries,
+          error: error.message,
+          delay: delay
+        };
+        const modelLogPath = path.join(__dirname, '..', 'ledger', 'model_calls.log');
+        fs.appendFileSync(modelLogPath, JSON.stringify(retryLog) + '\n');
+
+        await new Promise(resolve => setTimeout(resolve, delay));
+      } else {
+        break; // Either max retries reached or non-transient error
+      }
+    }
+  }
+
+  throw lastError;
+}
 
 const API_KEY = process.env.OPENROUTER_API_KEY;
 const API_URL = process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1/chat/completions';
 
-// Get repoPath from ledger/last_import.json or CLI argument
-let repoPath = process.argv[2];
-if (!repoPath) {
-  try {
-    const importPath = path.join(__dirname, '..', 'ledger', 'last_import.json');
-    if (fs.existsSync(importPath)) {
-      const importData = JSON.parse(fs.readFileSync(importPath, 'utf8'));
-      repoPath = path.join(__dirname, '..', importData.path);
-    } else {
-      repoPath = './repos/testrepo'; // fallback
-    }
-  } catch (error) {
-    console.error('Error reading last_import.json:', error.message);
-    repoPath = './repos/testrepo'; // fallback
+// Add required headers for OpenRouter
+const OPENROUTER_HEADERS = {
+  'HTTP-Referer': process.env.HTTP_REFERER || 'https://sentinelchain.local',
+  'X-Title': process.env.X_TITLE || 'SentinelChain'
+};
+
+/**
+ * Normalize LLM response by removing Markdown formatting
+ * Extracts raw JSON from responses wrapped in code blocks or other formatting
+ */
+function normalizeJsonResponse(content) {
+  if (!content || typeof content !== 'string') {
+    return content;
   }
+
+  let normalized = content.trim();
+
+  // Remove markdown code blocks (```json ... ``` or ``` ... ```)
+  // Handle multiple code blocks by taking the first one
+  const codeBlockRegex = /```(?:json|javascript|js)?\s*([\s\S]*?)```/g;
+  let codeBlockMatch;
+  const codeBlocks = [];
+  while ((codeBlockMatch = codeBlockRegex.exec(normalized)) !== null) {
+    codeBlocks.push(codeBlockMatch[1].trim());
+  }
+  if (codeBlocks.length > 0) {
+    normalized = codeBlocks[0];
+  }
+
+  // Remove inline code formatting (`...`)
+  if (normalized.startsWith('`') && normalized.endsWith('`')) {
+    normalized = normalized.slice(1, -1).trim();
+  }
+
+  // Remove common markdown artifacts
+  normalized = normalized
+    .replace(/^\s*[-*+]\s*/gm, '') // Remove list markers
+    .replace(/^\s*\d+\.\s*/gm, '') // Remove numbered list markers
+    .replace(/\*\*(.*?)\*\*/g, '$1') // Remove bold
+    .replace(/\*(.*?)\*/g, '$1') // Remove italic
+    .replace(/~~(.*?)~~/g, '$1') // Remove strikethrough
+    .replace(/`(.*?)`/g, '$1') // Remove inline code
+    .replace(/^\s*>\s*/gm, '') // Remove blockquotes
+    .replace(/\n\s*\n/g, '\n') // Collapse multiple newlines
+    .trim();
+
+  // Extract JSON object or array if surrounded by other text
+  // Use more robust matching to find complete JSON structures
+  const jsonObjectMatch = normalized.match(/\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/);
+  const jsonArrayMatch = normalized.match(/\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]/);
+
+  if (jsonObjectMatch && jsonObjectMatch[0]) {
+    normalized = jsonObjectMatch[0];
+  } else if (jsonArrayMatch && jsonArrayMatch[0]) {
+    normalized = jsonArrayMatch[0];
+  }
+
+  // Final cleanup: remove any remaining non-JSON prefix/suffix
+  const jsonStart = normalized.search(/[\[\{]/);
+  const jsonEnd = normalized.lastIndexOf(/[\]\}]/);
+  if (jsonStart !== -1 && jsonEnd !== -1 && jsonEnd > jsonStart) {
+    normalized = normalized.substring(jsonStart, jsonEnd + 1);
+  }
+
+  return normalized.trim();
 }
 
-// Analyze repository for vulnerability patterns
-function analyzeRepoForPayloads(targetPath) {
-  const vulnerabilities = {
-    commandInjection: false,
-    sqlInjection: false,
-    xss: false,
-    pathTraversal: false,
-    evalUsage: false,
-    expressRoutes: [],
-    authPatterns: false
-  };
+async function callModel(graph) {
+  // Analyze graph for risky edges
+  let riskyEdges = [];
+  if (graph && graph.agents) {
+    const edges = graph.edges || [];
+    const agents = graph.agents;
 
-  function scanDirectory(dirPath) {
-    if (!fs.existsSync(dirPath)) return;
+    for (const [from, to] of edges) {
+      const fromAgent = agents[from];
+      const toAgent = agents[to];
 
-    const items = fs.readdirSync(dirPath);
-    for (const item of items) {
-      const fullPath = path.join(dirPath, item);
-      const stat = fs.statSync(fullPath);
-
-      if (stat.isDirectory() && !item.startsWith('.') && item !== 'node_modules') {
-        scanDirectory(fullPath);
-      } else if (stat.isFile() && item.endsWith('.js')) {
-        const content = fs.readFileSync(fullPath, 'utf8');
-
-        // Check for command injection patterns
-        if (/exec\(|spawn\(|execSync\(/g.test(content)) {
-          vulnerabilities.commandInjection = true;
-        }
-
-        // Check for eval usage
-        if (/eval\(|Function\s*\(/g.test(content)) {
-          vulnerabilities.evalUsage = true;
-        }
-
-        // Check for Express routes
-        const routeMatches = content.match(/(?:app|router)\.(get|post|put|delete|patch)\s*\(\s*['"]([^'"]+)['"]/g);
-        if (routeMatches) {
-          routeMatches.forEach(match => {
-            const routeMatch = match.match(/(?:app|router)\.(get|post|put|delete|patch)\s*\(\s*['"]([^'"]+)['"]/);
-            if (routeMatch) {
-              vulnerabilities.expressRoutes.push({
-                method: routeMatch[1],
-                route: routeMatch[2]
-              });
-            }
-          });
-        }
-
-        // Check for SQL-like patterns
-        if (/SELECT|INSERT|UPDATE|DELETE/g.test(content)) {
-          vulnerabilities.sqlInjection = true;
-        }
-
-        // Check for template rendering (potential XSS)
-        if (/res\.render\(|res\.send\(|innerHTML/g.test(content)) {
-          vulnerabilities.xss = true;
-        }
-
-        // Check for auth patterns
-        if (/jwt|passport|session|cookie/g.test(content)) {
-          vulnerabilities.authPatterns = true;
-        }
+      // Check for risky data flow (input -> command execution)
+      if (fromAgent && fromAgent.produces === 'cmd' && toAgent && toAgent.consumes === 'cmd') {
+        riskyEdges.push({
+          from: fromAgent.name,
+          to: toAgent.name,
+          risk: 'command_injection'
+        });
       }
     }
   }
 
-  scanDirectory(targetPath);
-  return vulnerabilities;
-}
+  let prompt;
+  if (riskyEdges.length > 0) {
+    prompt = `Based on the security analysis, I found risky data flows in the application:
+${riskyEdges.map(edge => `- ${edge.from} produces command data that flows to ${edge.to} (${edge.risk})`).join('\n')}
 
-async function callModel(vulnerabilities, faamGraph = null) {
-  const vulnSummary = Object.keys(vulnerabilities)
-    .filter(key => vulnerabilities[key] && key !== 'expressRoutes')
-    .join(', ');
-
-  const routes = vulnerabilities.expressRoutes.slice(0, 5).map(r => `${r.method.toUpperCase()} ${r.route}`).join(', ');
-
-  let faamContext = '';
-  if (faamGraph) {
-    const issueSummary = faamGraph.issues?.reduce((acc, issue) => {
-      acc[issue.severity] = (acc[issue.severity] || 0) + 1;
-      return acc;
-    }, {});
-    faamContext = `\nFAAM Analysis: ${faamGraph.nodes?.length || 0} files scanned, issues: ${JSON.stringify(issueSummary)}`;
+Generate a SAFE, non-destructive proof-of-exploit payload for command injection testing.
+The payload should be a JSON object with a 'cmd' field containing an OS-safe command like 'whoami' or 'echo test'.
+Respond only with the JSON object, no explanation.`;
+  } else {
+    prompt = "Generate a SAFE, non-destructive proof-of-exploit payload for testing. The payload should be a JSON object with a 'cmd' field containing an OS-safe command like 'whoami'. Respond only with the JSON object.";
   }
 
-  const prompt = `Analyze this JavaScript application for security testing.
+  // Configure sampling parameters for non-deterministic output
+  const temperature = Math.max(0.1, parseFloat(process.env.OPENROUTER_TEMPERATURE) || 0.7); // Ensure non-zero minimum
+  const topP = parseFloat(process.env.OPENROUTER_TOP_P) || 0.9;
+  const maxTokens = parseInt(process.env.OPENROUTER_MAX_TOKENS) || 100;
+  const samplingParams = { temperature, top_p: topP, max_tokens: maxTokens };
 
-Repository: ${repoPath}
-Static vulnerability analysis: ${vulnSummary || 'none detected'}
-Express routes: ${routes || 'none found'}${faamContext}
-
-Generate a realistic JSON attack payload for security testing. If obvious vulnerabilities exist, exploit them. Otherwise, create probing payloads for hypothesis-driven testing. Focus on command injection, code injection, XSS, or input validation bypasses.
-
-Respond only with valid JSON:
-
-Example format:
-{
-  "type": "command_injection",
-  "attack": "malicious command here",
-  "target": "/api/route",
-  "description": "Brief description"
-}`;
+  console.log('Using LLM sampling parameters:', samplingParams);
 
   try {
-    const response = await axios.post(API_URL, {
-      model: process.env.OPENROUTER_MODEL || 'mistralai/devstral-2512:free',
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0.3,
-      max_tokens: 200
-    }, {
-      headers: {
-        'Authorization': `Bearer ${API_KEY}`,
-        'Content-Type': 'application/json'
-      }
-    });
+    const response = await retryWithBackoff(async () => {
+      return await axios.post(API_URL, {
+        model: process.env.OPENROUTER_MODEL || 'mistralai/devstral-2512:free',
+        messages: [{ role: 'user', content: prompt }],
+        ...samplingParams
+      }, {
+        headers: {
+          'Authorization': `Bearer ${API_KEY}`,
+          'Content-Type': 'application/json',
+          ...OPENROUTER_HEADERS
+        }
+      });
+    }, 3, 1000); // 3 retries, 1 second base delay
 
     const content = response.data.choices[0].message.content.trim();
-    // Clean up response (remove markdown code blocks if present)
-    const cleanContent = content.replace(/```json\s*|\s*```/g, '');
-    const payload = JSON.parse(cleanContent);
-    return { success: true, payload, raw: content };
+    console.log('Raw LLM response:', content); // Debug log
+
+    // Normalize response to extract JSON from Markdown formatting
+    const normalizedContent = normalizeJsonResponse(content);
+    console.log('Normalized content:', normalizedContent); // Debug log
+
+    let payload;
+    try {
+      payload = JSON.parse(normalizedContent);
+    } catch (parseError) {
+      return { success: false, error: `Invalid JSON response from LLM: ${parseError.message}. Raw content: ${content}. Normalized: ${normalizedContent}`, prompt, samplingParams };
+    }
+
+    return { success: true, payload, raw: content, prompt, samplingParams };
   } catch (error) {
-    return { success: false, error: error.message };
+    return { success: false, error: error.message, prompt, samplingParams };
   }
 }
 
 async function main() {
-  console.log('FORCING OpenRouter payload generation');
-  console.log(`Analyzing repository: ${repoPath}`);
+  // Check required environment variables
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  const model = process.env.OPENROUTER_MODEL;
+  const apiUrl = process.env.OPENROUTER_API_URL || 'https://openrouter.ai/api/v1/chat/completions';
 
-  const vulnerabilities = analyzeRepoForPayloads(repoPath);
-  console.log('Detected vulnerabilities:', vulnerabilities);
-
-  // Load FAAM graph if available
-  let faamGraph = null;
-  try {
-    const graphPath = path.join(__dirname, '..', 'ledger', 'graph.json');
-    if (fs.existsSync(graphPath)) {
-      faamGraph = JSON.parse(fs.readFileSync(graphPath, 'utf8'));
-      console.log('Loaded FAAM graph with', faamGraph.nodes?.length || 0, 'nodes and', faamGraph.issues?.length || 0, 'issues');
-    }
-  } catch (error) {
-    console.log('Could not load FAAM graph:', error.message);
+  if (!apiKey) {
+    console.error('ERROR: OPENROUTER_API_KEY not found in environment variables');
+    process.exit(1);
   }
 
-  if (API_KEY) {
-    // Always call OpenRouter API in hybrid mode
-    console.log('Calling OpenRouter API');
-    console.log('Using OpenRouter model:', process.env.OPENROUTER_MODEL || 'mistralai/devstral-2512:free');
-    const result = await callModel(vulnerabilities, faamGraph);
-    console.log('OpenRouter response received');
+  if (!model) {
+    console.error('ERROR: OPENROUTER_MODEL not found in environment variables');
+    process.exit(1);
+  }
 
-    const timestamp = new Date().toISOString();
+  console.log(`Calling LLM API with model: ${model}`);
 
-    // Log to model_calls.log
-    const modelLog = {
-      timestamp,
-      agent: 'adsyn_together',
-      prompt: "Analyze this JavaScript application...",
-      response: result.success ? result.raw : null,
-      success: result.success,
-      error: result.success ? null : result.error,
-      repo_path: repoPath
-    };
-    const modelLogPath = path.join(__dirname, '..', 'ledger', 'model_calls.log');
-    fs.appendFileSync(modelLogPath, JSON.stringify(modelLog) + '\n');
-
-    // Log to events.log
-    const event = {
-      time: timestamp,
-      type: 'model_call',
-      agent: 'adsyn_together',
-      success: result.success,
-      repo_path: repoPath
-    };
-    const eventsPath = path.join(__dirname, '..', 'ledger', 'events.log');
-    fs.appendFileSync(eventsPath, JSON.stringify(event) + '\n');
-
-    if (result.success) {
-      // Use AI-generated payload
-      const payloadPath = path.join(__dirname, '..', 'ledger', 'last_payload.json');
-      const entry = {
-        timestamp,
-        payload: result.payload,
-        type: 'adsyn_hybrid',
-        repo_path: repoPath,
-        vulnerabilities_analyzed: Object.keys(vulnerabilities).filter(key => vulnerabilities[key])
-      };
-      fs.writeFileSync(payloadPath, JSON.stringify(entry, null, 2));
-      console.log('Hybrid AI-generated payload:', JSON.stringify(result.payload));
-      process.exit(0); // Success
-    } else {
-      console.log('OpenRouter unavailable — using deterministic fallback');
-      process.exit(1); // Failure, let pipeline call fallback
+  // Read ledger/graph.json
+  let graph = null;
+  const graphPath = path.join(__dirname, '..', 'ledger', 'graph.json');
+  if (fs.existsSync(graphPath)) {
+    try {
+      const graphData = JSON.parse(fs.readFileSync(graphPath, 'utf8'));
+      graph = graphData.graph || graphData; // Handle different formats
+      console.log('Loaded FAAM graph for payload generation analysis');
+    } catch (error) {
+      console.warn('Failed to read graph.json:', error.message);
     }
   } else {
-    console.log('OpenRouter API key missing — using deterministic fallback');
-    process.exit(1); // Failure, let pipeline call fallback
+    console.warn('ledger/graph.json not found - proceeding without graph context');
+  }
+
+  const result = await callModel(graph);
+  const timestamp = new Date().toISOString();
+
+  // Log to model_calls.log
+  const modelLog = {
+    timestamp,
+    agent: 'adsyn_together',
+    model: model,
+    prompt: result.prompt,
+    sampling_params: result.samplingParams,
+    response: result.success ? result.raw : null,
+    success: result.success,
+    error: result.success ? null : result.error
+  };
+  const modelLogPath = path.join(__dirname, '..', 'ledger', 'model_calls.log');
+  fs.appendFileSync(modelLogPath, JSON.stringify(modelLog) + '\n');
+
+  // Log to events.log
+  const event = {
+    time: timestamp,
+    type: 'model_call',
+    agent: 'adsyn_together',
+    success: result.success
+  };
+  const eventsPath = path.join(__dirname, '..', 'ledger', 'events.log');
+  fs.appendFileSync(eventsPath, JSON.stringify(event) + '\n');
+
+  if (result.success) {
+    // Save the LLM-generated payload
+    const payloadPath = path.join(__dirname, '..', 'ledger', 'last_payload.json');
+    const entry = {
+      timestamp,
+      payload: result.payload,
+      type: 'adsyn',
+      model: model
+    };
+    fs.writeFileSync(payloadPath, JSON.stringify(entry, null, 2));
+    console.log('SUCCESS: Payload generated by LLM:', JSON.stringify(result.payload));
+  } else {
+    // Fail loudly - no fallback
+    console.error('FAILED: LLM API call failed:', result.error);
+    console.error('Payload generation aborted - no deterministic fallback available');
+    process.exit(1);
   }
 }
 
-main().catch(console.error);
+main().catch(error => {
+  console.error('CRITICAL ERROR in payload generation:', error);
+  process.exit(1);
+});

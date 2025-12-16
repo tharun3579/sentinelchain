@@ -1,0 +1,5 @@
+{
+  "decision": "monitor",
+  "reason": "While there was a failed attack and recent scans, the patch confidence is moderate (55.2%) and no AutoFix was applied. The activity is not critical enough to warrant a full pipeline run, but continued monitoring is prudent.",
+  "summary": "Attacks: 1, AutoFix: 0, Confidence: 55.2%"
+}
